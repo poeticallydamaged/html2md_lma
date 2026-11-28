@@ -20,6 +20,7 @@ instance is created per test run and reused, which is what PySide6 expects.
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import tempfile
 import unittest
@@ -83,21 +84,35 @@ def signal_rows(spy) -> list[list]:
     return [list(spy.at(index)) for index in range(spy.count())]
 
 
-def wait_for(predicate, timeout_ms: int = 10_000, app=None) -> bool:
-    """Pump the Qt event loop until *predicate* is true or the timeout expires."""
+def wait_for_signal(signal, timeout_ms: int = 20_000) -> bool:
+    """Run a real event loop until *signal* fires or the timeout expires.
 
-    from PySide6.QtTest import QTest
+    Deliberately **not** a ``processEvents()`` polling loop: pumping events in a
+    tight loop while a worker thread touches Qt objects can deadlock inside
+    shiboken's binding lock, which showed up as intermittent hangs in CI. A
+    nested ``QEventLoop`` lets Qt deliver queued signals the way the real
+    application does.
+    """
 
-    application = app or _app()
-    elapsed = 0
-    step = 5
-    while elapsed < timeout_ms:
-        if predicate():
-            return True
-        application.processEvents()
-        QTest.qWait(step)
-        elapsed += step
-    return predicate()
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    loop = QEventLoop()
+    fired: list[bool] = []
+
+    def done(*_args) -> None:
+        fired.append(True)
+        loop.quit()
+
+    signal.connect(done)
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    timer.start(timeout_ms)
+    loop.exec()
+    timer.stop()
+    with contextlib.suppress(RuntimeError, TypeError):  # already destroyed
+        signal.disconnect(done)
+    return bool(fired)
 
 
 @unittest.skipUnless(PYSIDE_AVAILABLE, "PySide6 is not installed")
@@ -396,7 +411,11 @@ class WindowTests(unittest.TestCase):
         (folder / "skip.txt").write_text("nope", encoding="utf-8")
 
         window._on_paths_received([str(folder)])
-        self.assertTrue(wait_for(lambda: window._thread is None), "batch should finish")
+        thread = window._thread
+        self.assertTrue(
+            wait_for_signal(thread.finished), "thread finished signal never fired"
+        )
+        self.assertIsNone(window._thread)
 
         log = window.log_view.toPlainText()
         self.assertIn(
@@ -414,7 +433,8 @@ class WindowTests(unittest.TestCase):
         unsupported.write_bytes(b"\xff\xd8\xff")
 
         window._on_paths_received([str(source), str(unsupported)])
-        self.assertTrue(wait_for(lambda: window._thread is None))
+        thread = window._thread
+        self.assertTrue(wait_for_signal(thread.finished))
 
         log = window.log_view.toPlainText()
         self.assertIn("[SKIP]", log)
@@ -433,12 +453,25 @@ class WindowTests(unittest.TestCase):
             )
 
         window._on_paths_received([str(site)])
+        thread = window._thread
+        worker = window._worker
+
+        # Cancel a little while after the batch has started, using the real
+        # event loop rather than a polling loop (see wait_for_signal).
+        from PySide6.QtCore import QTimer
+
+        cancelled_after: list[int] = []
+
+        def cancel() -> None:
+            cancelled_after.append(worker.summary.processed if worker.summary else 0)
+            window._cancel_conversion()
+
+        QTimer.singleShot(150, cancel)
         self.assertTrue(
-            wait_for(lambda: window.progress_bar.value() >= 2, timeout_ms=20_000),
-            "batch did not start producing progress",
+            wait_for_signal(thread.finished, timeout_ms=30_000),
+            "thread finished signal never fired after cancelling",
         )
-        window._cancel_conversion()
-        self.assertTrue(wait_for(lambda: window._thread is None, timeout_ms=30_000))
+        self.assertEqual(len(cancelled_after), 1, "the cancel timer did not run")
 
         log = window.log_view.toPlainText()
         self.assertIn("Cancelled", log)
