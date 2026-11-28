@@ -8,11 +8,16 @@ unmodified ``converter.py`` pipeline (``ConversionOptions`` with the
 corresponding flags) inside a temporary directory, and the resulting log lines
 mirror the formatting of ``worker.py``.
 
+The server binds to ``127.0.0.1`` only and is a **localhost development aid**:
+there is no authentication, so it must never be exposed on a LAN interface or
+proxied publicly. Request size is capped (:data:`MAX_REQUEST_BYTES`) and
+malformed JSON is rejected with ``400``; oversized bodies get ``413``.
+
 Usage::
 
-    python preview/server.py            # then open http://0.0.0.0:8080
+    python preview/server.py            # then open http://127.0.0.1:8080
 
-Set ``PREVIEW_PORT`` to change the port.
+Set ``PREVIEW_HOST`` / ``PREVIEW_PORT`` to change the bind address or port.
 """
 
 from __future__ import annotations
@@ -32,7 +37,15 @@ sys.path.insert(0, str(ROOT.parent))
 from converter import ConversionOptions, convert_html_file, is_supported  # noqa: E402
 from worker import LOG_ERROR, LOG_INFO, LOG_OK, LOG_SKIP, LOG_WARN  # noqa: E402
 
+#: Localhost only by deliberate default; see the module docstring.
+HOST = os.environ.get("PREVIEW_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PREVIEW_PORT", "8080"))
+
+#: Largest accepted request body (the API only sends a list of sample names).
+MAX_REQUEST_BYTES = 64 * 1024
+
+#: Largest accepted sample selection; the preview only ships a handful.
+MAX_SELECTED_FILES = 32
 
 #: One HTML fixture per sample "file" exposed in the preview, keyed by name.
 _FIXTURES = {
@@ -229,25 +242,72 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found", "text/plain; charset=utf-8")
 
+    def _send_json(self, status: int, payload: dict) -> None:
+        self._send(status, json.dumps(payload).encode(), "application/json")
+
     def do_POST(self) -> None:  # noqa: N802 - stdlib API
         if self.path != "/api/convert":
             self._send(404, b"not found", "text/plain; charset=utf-8")
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self._send_json(411, {"error": "Content-Length required"})
+            return
         try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
-            self._send(400, b'{"error":"invalid json"}', "application/json")
+            length = int(raw_length)
+        except ValueError:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return
+        if length < 0:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return
+        if length > MAX_REQUEST_BYTES:
+            # Do not read the body: refuse early and close the connection.
+            self.close_connection = True
+            self._send_json(
+                413,
+                {"error": f"request body over {MAX_REQUEST_BYTES} bytes"},
+            )
             return
 
-        result = run_batch(payload.get("files", []), payload.get("options", {}))
+        body = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(body or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"error": "JSON body must be an object"})
+            return
+
+        files = payload.get("files", [])
+        if not isinstance(files, list) or not all(
+            isinstance(item, str) for item in files
+        ):
+            self._send_json(400, {"error": "files must be a list of names"})
+            return
+        if len(files) > MAX_SELECTED_FILES:
+            self._send_json(
+                400, {"error": f"at most {MAX_SELECTED_FILES} files per request"}
+            )
+            return
+
+        options = payload.get("options", {})
+        if not isinstance(options, dict):
+            self._send_json(400, {"error": "options must be an object"})
+            return
+
+        result = run_batch(files, options)
         self._send(200, json.dumps(result).encode(), "application/json")
 
 
 def main() -> None:
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), _Handler)
-    print(f"Preview ready on http://0.0.0.0:{PORT}", flush=True)
+    server = ThreadingHTTPServer((HOST, PORT), _Handler)
+    print(
+        f"Preview ready on http://{HOST}:{PORT} (localhost only — do not expose)",
+        flush=True,
+    )
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         threading.Event().wait()

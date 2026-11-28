@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, Signal, Slot
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -37,7 +37,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -388,7 +387,11 @@ class DropZone(QFrame):
 class MainWindow(QMainWindow):
     """Application window: drop zone, options, progress and activity log."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        settings: QSettings | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(760, 620)
@@ -396,7 +399,14 @@ class MainWindow(QMainWindow):
 
         self._thread: QThread | None = None
         self._worker: ConversionWorker | None = None
-        self._settings = QSettings(APP_ORGANISATION, "HTML2MD")
+        # Tests inject an isolated QSettings; production uses the user's config.
+        self._settings = settings or QSettings(APP_ORGANISATION, "HTML2MD")
+
+        # Single close state, shared by closeEvent() and the worker callbacks.
+        self._close_pending = False
+        self._closing = False
+        self._closing_complete = False
+        self._cancel_requested = False
 
         self._build_ui()
         self._restore_settings()
@@ -453,8 +463,17 @@ class MainWindow(QMainWindow):
         options_layout.setColumnStretch(1, 1)
 
         self.browse_button = QPushButton("Browse Files…")
-        self.browse_button.setToolTip("Select one or more .html/.htm files")
+        self.browse_button.setToolTip(
+            "Select one or more .html/.htm files (hold Ctrl or Shift to pick several)"
+        )
         self.browse_button.clicked.connect(self.browse_files)
+
+        self.browse_folder_button = QPushButton("Browse Folder…")
+        self.browse_folder_button.setToolTip(
+            "Pick a folder and convert every .html/.htm file inside it, "
+            "including subfolders"
+        )
+        self.browse_folder_button.clicked.connect(self.browse_folder)
 
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setObjectName("danger")
@@ -467,6 +486,7 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
         buttons.addWidget(self.browse_button)
+        buttons.addWidget(self.browse_folder_button)
         buttons.addWidget(self.cancel_button)
         buttons.addStretch(1)
         buttons.addWidget(self.clear_button)
@@ -564,11 +584,36 @@ class MainWindow(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Select HTML files",
-            str(Path.home()),
+            str(self._last_browse_dir()),
             "HTML files (*.html *.htm);;All files (*)",
         )
         if files:
+            self._settings.setValue("last_browse_dir", str(Path(files[0]).parent))
             self._on_paths_received(files)
+
+    def browse_folder(self) -> None:
+        """Ask the user for a folder and convert every page inside it."""
+
+        if self._busy():
+            return
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select a folder containing HTML files",
+            str(self._last_browse_dir()),
+            QFileDialog.Option.ShowDirsOnly,
+        )
+        if folder:
+            self._settings.setValue("last_browse_dir", folder)
+            self._on_paths_received([folder])
+
+    def _last_browse_dir(self) -> Path:
+        """Return the remembered browse location, falling back to home."""
+
+        remembered = self._settings.value("last_browse_dir", "", type=str)
+        if remembered and Path(remembered).is_dir():
+            return Path(remembered)
+        return Path.home()
 
     def clear_log(self) -> None:
         """Empty the activity log."""
@@ -595,17 +640,16 @@ class MainWindow(QMainWindow):
         selection = [Path(path).expanduser() for path in paths]
         discovery = discover_html_files(selection)
 
+        empty_folders = {path.resolve() for path in discovery.empty_folders}
         for ignored in discovery.ignored:
+            if ignored.is_dir():
+                if ignored.resolve() in empty_folders:
+                    self._append_log(
+                        f"{LOG_SKIP} {ignored} (no .html/.htm files inside)"
+                    )
+                continue
             reason = "unsupported file type" if ignored.exists() else "path not found"
             self._append_log(f"{LOG_SKIP} {ignored} ({reason})")
-
-        # Folders that contain no pages are worth calling out explicitly.
-        discovered = set(discovery.sources)
-        for folder in selection:
-            if folder.is_dir() and not any(
-                folder in source.parents for source in discovered
-            ):
-                self._append_log(f"{LOG_SKIP} {folder} (no .html/.htm files inside)")
 
         if not discovery.sources:
             self.progress_bar.setRange(0, 1)
@@ -641,6 +685,7 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._on_thread_finished)
+        thread.finished.connect(self._close_when_done)
 
         self._thread = thread
         self._worker = worker
@@ -672,25 +717,31 @@ class MainWindow(QMainWindow):
             )
         self.cancel_button.setEnabled(False)
 
+    @Slot()
     def _on_thread_finished(self) -> None:
         # The worker and thread delete themselves; drop our references so a new
         # batch can start and closing the window is safe.
         self._worker = None
         self._thread = None
         self._set_busy(False)
+        if self._close_pending:
+            # closeEvent() already decided to close; _close_when_done() runs
+            # next on the queued connection and performs the final close.
+            self.status_label.setText("Finished — closing.")
 
     def _set_busy(self, busy: bool) -> None:
         for widget in (
             self.drop_zone,
             self.browse_button,
+            self.browse_folder_button,
             self.extract_images_check,
             self.overwrite_check,
             self.frontmatter_check,
             self.raw_tables_check,
         ):
             widget.setEnabled(not busy)
-        self.cancel_button.setEnabled(busy)
-        if busy:
+        self.cancel_button.setEnabled(busy and not self._closing)
+        if busy and not self._closing:
             self.status_label.setText("Converting…")
 
     # -- logging -----------------------------------------------------------
@@ -720,23 +771,60 @@ class MainWindow(QMainWindow):
     # -- shutdown ----------------------------------------------------------
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
-        """Stop a running batch cleanly, then persist settings."""
+        """Close immediately when idle; otherwise defer to the worker.
 
-        if self._busy() and self._worker is not None:
+        Qt's wait functions are never called here: blocking the GUI thread on a
+        worker is what made the old close path hang. Instead the close is
+        *deferred*: cancellation is requested, the window hides itself, and
+        :meth:`_on_thread_finished` closes it for real once the thread exits.
+        Settings are saved exactly once, in whichever path finishes first.
+        """
+
+        if not self._busy():
+            self._finish_close()
+            event.accept()
+            return
+
+        # Defer: the completed batch calls back into _on_thread_finished().
+        self._close_pending = True
+        self._set_closing_state(True)
+        self._append_log(
+            f"{LOG_INFO} Closing after the current file — cancelling the batch."
+        )
+        if self._worker is not None:
+            self._cancel_requested = True
             self._worker.request_cancel()
-            thread = self._thread
-            if thread is not None and not thread.wait(3000):
-                QMessageBox.warning(
-                    self,
-                    "Conversion in progress",
-                    "A conversion is still finishing.\n"
-                    "Please wait a moment and close the window again.",
-                )
-                event.ignore()
-                return
+        event.ignore()
+        self.hide()
 
+    def _set_closing_state(self, closing: bool) -> None:
+        """Reflect the pending-close state in the controls."""
+
+        self._closing = closing
+        self.browse_button.setEnabled(not closing and not self._busy())
+        self.browse_folder_button.setEnabled(not closing and not self._busy())
+        self.drop_zone.setEnabled(not closing)
+        self.cancel_button.setEnabled(not closing and self._busy())
+        if closing:
+            self.status_label.setText("Finishing the current file…")
+
+    @Slot()
+    def _close_when_done(self) -> None:
+        """The worker has stopped: honour a pending close request."""
+
+        if not self._close_pending:
+            return
+        self._finish_close()
+        self.close()
+
+    def _finish_close(self) -> None:
+        """Persist state once and release references to the batch."""
+
+        if self._closing_complete:
+            return
+        self._closing_complete = True
+        self._cancel_requested = False
         self._save_settings()
-        event.accept()
 
 
 def run() -> int:

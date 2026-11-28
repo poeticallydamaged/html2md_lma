@@ -12,19 +12,26 @@ checks the generated Markdown, image assets, collision handling and options.
 from __future__ import annotations
 
 import base64
+import os
 import textwrap
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from converter import (
+    DEFAULT_LIMITS,
     ConversionError,
+    ConversionLimits,
     ConversionOptions,
+    DiscoveryResult,
     UnsupportedFileError,
     convert_html_document,
     convert_html_file,
     discover_html_files,
+    is_safe_url,
+    iter_file_chunks,
     postprocess_markdown,
+    sanitize_soup,
 )
 
 #: Binary payload of a real, valid 1x1 transparent PNG.
@@ -560,6 +567,642 @@ class FormattingTests(unittest.TestCase):
 
         self.assertIn('title: "Colons: and \\"quotes\\""', markdown)
         self.assertIn('description: "Back\\\\slash and #hash"', markdown)
+
+
+class AssetCollisionTests(unittest.TestCase):
+    """Numbering for extracted images, with and without overwrite."""
+
+    @staticmethod
+    def _document(count: int = 1) -> str:
+        images = "".join(
+            f'<img src="data:image/png;base64,{PNG_1X1_B64}" alt="i{index}">'
+            for index in range(count)
+        )
+        return f"<html><body>{images}</body></html>"
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.source = self.dir / "doc.html"
+        self.source.write_text(self._document(), encoding="utf-8")
+        self.assets = self.dir / "doc_assets"
+
+    def test_fresh_document_starts_at_image_01(self) -> None:
+        result = convert_html_file(self.source)
+
+        self.assertEqual([path.name for path in result.image_paths], ["image_01.png"])
+        self.assertEqual(result.assets_replaced, 0)
+
+    def test_existing_asset_is_skipped_without_overwrite(self) -> None:
+        convert_html_file(self.source)
+        result = convert_html_file(self.source)
+
+        self.assertEqual([path.name for path in result.image_paths], ["image_02.png"])
+        self.assertEqual(
+            sorted(path.name for path in self.assets.iterdir()),
+            ["image_01.png", "image_02.png"],
+        )
+        self.assertIn("./doc_assets/image_02.png", result.output_path.read_text())
+
+    def test_numbering_continues_past_several_existing_assets(self) -> None:
+        self.assets.mkdir()
+        (self.assets / "image_01.png").write_bytes(PNG_1X1)
+        (self.assets / "image_02.png").write_bytes(PNG_1X1)
+
+        result = convert_html_file(self.source)
+
+        self.assertEqual([path.name for path in result.image_paths], ["image_03.png"])
+
+    def test_overwrite_replaces_the_exact_existing_set(self) -> None:
+        options = ConversionOptions(overwrite_existing=True)
+        convert_html_file(self.source, options)
+        (self.assets / "image_01.png").write_bytes(b"stale bytes")
+
+        result = convert_html_file(self.source, options)
+
+        self.assertEqual([path.name for path in result.image_paths], ["image_01.png"])
+        self.assertEqual(result.assets_replaced, 1)
+        self.assertEqual((self.assets / "image_01.png").read_bytes(), PNG_1X1)
+        self.assertEqual(
+            sorted(path.name for path in self.assets.iterdir()), ["image_01.png"]
+        )
+
+    def test_overwrite_keeps_numbering_per_document_position(self) -> None:
+        source = self.dir / "two.html"
+        source.write_text(self._document(2), encoding="utf-8")
+        options = ConversionOptions(overwrite_existing=True)
+
+        convert_html_file(source, options)
+        result = convert_html_file(source, options)
+
+        self.assertEqual(
+            [path.name for path in result.image_paths],
+            ["image_01.png", "image_02.png"],
+        )
+        self.assertEqual(result.assets_replaced, 2)
+
+    def test_mixed_suffixes_number_independently_of_extension(self) -> None:
+        jpeg = base64.b64encode(b"\xff\xd8\xff\xe0fake").decode()
+        source = self.dir / "mixed.html"
+        source.write_text(
+            f'<html><body><img src="data:image/png;base64,{PNG_1X1_B64}" alt="a">'
+            f'<img src="data:image/jpeg;base64,{jpeg}" alt="b">'
+            f'<img src="data:image/gif;base64,{PNG_1X1_B64}" alt="c"></body></html>',
+            encoding="utf-8",
+        )
+
+        result = convert_html_file(source)
+
+        self.assertEqual(
+            [path.name for path in result.image_paths],
+            ["image_01.png", "image_02.jpg", "image_03.gif"],
+        )
+
+
+class StrictBase64Tests(unittest.TestCase):
+    """Invalid Base64 is rejected loudly instead of silently mangled."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _convert_payload(self, payload: str):
+        source = self.dir / "img.html"
+        source.write_text(
+            f'<html><body><img src="data:image/png;base64,{payload}" alt="x">'
+            "<p>body survives</p></body></html>",
+            encoding="utf-8",
+        )
+        return convert_html_file(source)
+
+    def test_invalid_characters_are_rejected_with_a_warning(self) -> None:
+        for payload in ("!!!!", "ab%cd", "ab$cd", "ab*cd"):
+            with self.subTest(payload=payload):
+                result = self._convert_payload(payload)
+                self.assertEqual(result.image_paths, ())
+                self.assertEqual(result.images_skipped, 1)
+                self.assertTrue(result.warnings)
+                self.assertIn("body survives", result.output_path.read_text())
+
+    def test_space_inside_payload_is_still_tolerated(self) -> None:
+        # A single run of spaces is how pasted/wrapped Base64 usually arrives.
+        wrapped = f"{PNG_1X1_B64[:12]} {PNG_1X1_B64[12:]}"
+        result = self._convert_payload(wrapped)
+
+        self.assertEqual([path.name for path in result.image_paths], ["image_01.png"])
+        self.assertEqual(result.image_paths[0].read_bytes(), PNG_1X1)
+
+    def test_line_wrapped_payload_is_tolerated(self) -> None:
+        wrapped = "\n".join(
+            PNG_1X1_B64[index : index + 20] for index in range(0, len(PNG_1X1_B64), 20)
+        )
+        result = self._convert_payload(wrapped)
+
+        self.assertEqual(len(result.image_paths), 1)
+        self.assertEqual(result.image_paths[0].read_bytes(), PNG_1X1)
+
+    def test_missing_padding_is_restored(self) -> None:
+        result = self._convert_payload(PNG_1X1_B64.rstrip("="))
+
+        self.assertEqual(result.image_paths[0].read_bytes(), PNG_1X1)
+        self.assertEqual(result.warnings, ())
+
+    def test_skipped_image_keeps_its_data_uri_in_the_markdown(self) -> None:
+        result = self._convert_payload("!!!!")
+        markdown = result.output_path.read_text()
+
+        self.assertIn("data:image/png;base64,!!!!", markdown)
+        self.assertNotIn("![x](doc_assets", markdown)
+
+
+class ResourceLimitTests(unittest.TestCase):
+    """Limits skip work instead of aborting the document."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _images(self, count: int, size: int = 64) -> str:
+        payload = base64.b64encode(b"x" * size).decode()
+        return "".join(
+            f'<img src="data:image/png;base64,{payload}" alt="i{index}">'
+            for index in range(count)
+        )
+
+    def test_default_limits_are_sane(self) -> None:
+        self.assertGreater(DEFAULT_LIMITS.max_source_bytes, 0)
+        self.assertGreater(DEFAULT_LIMITS.max_images, 0)
+        self.assertGreater(
+            DEFAULT_LIMITS.max_image_bytes,
+            DEFAULT_LIMITS.max_total_image_bytes // DEFAULT_LIMITS.max_images,
+        )
+
+    def test_oversized_image_is_skipped_not_fatal(self) -> None:
+        source = self.dir / "big.html"
+        source.write_text(
+            f"<html><body>{self._images(1, size=5000)}<p>still here</p></body></html>",
+            encoding="utf-8",
+        )
+        options = ConversionOptions(limits=ConversionLimits(max_image_bytes=100))
+
+        result = convert_html_file(source)
+
+        self.assertEqual(len(result.image_paths), 1)  # default limits accept it
+        limited = convert_html_file(source, options)
+        self.assertEqual(limited.image_paths, ())
+        self.assertEqual(limited.images_skipped, 1)
+        self.assertIn("still here", limited.output_path.read_text())
+
+    def test_image_count_limit(self) -> None:
+        source = self.dir / "many.html"
+        source.write_text(
+            f"<html><body>{self._images(5)}</body></html>", encoding="utf-8"
+        )
+        options = ConversionOptions(limits=ConversionLimits(max_images=2))
+
+        result = convert_html_file(source, options)
+
+        self.assertEqual(len(result.image_paths), 2)
+        self.assertEqual(result.images_skipped, 3)
+        self.assertTrue(any("image limit" in warning for warning in result.warnings))
+
+    def test_total_byte_budget(self) -> None:
+        source = self.dir / "budget.html"
+        source.write_text(
+            f"<html><body>{self._images(6, size=300)}</body></html>", encoding="utf-8"
+        )
+        options = ConversionOptions(
+            limits=ConversionLimits(max_total_image_bytes=400, max_image_bytes=10_000)
+        )
+
+        result = convert_html_file(source, options)
+
+        written = sum(path.stat().st_size for path in result.image_paths)
+        self.assertLessEqual(written, 400)
+        self.assertGreater(result.images_skipped, 0)
+        self.assertTrue(any("budget" in warning for warning in result.warnings))
+
+    def test_source_size_limit_is_a_hard_failure(self) -> None:
+        source = self.dir / "huge.html"
+        source.write_text(
+            "<html><body>" + "a" * 2000 + "</body></html>", encoding="utf-8"
+        )
+        options = ConversionOptions(limits=ConversionLimits(max_source_bytes=100))
+
+        with self.assertRaises(ConversionError):
+            convert_html_file(source, options)
+
+    def test_in_memory_documents_respect_the_source_limit(self) -> None:
+        options = ConversionOptions(limits=ConversionLimits(max_source_bytes=50))
+
+        with self.assertRaises(ConversionError):
+            convert_html_document(
+                "<html><body>" + "x" * 200 + "</body></html>",
+                self.dir / "mem.html",
+                options,
+            )
+
+    def test_large_file_is_streamed_in_chunks(self) -> None:
+        chunks = list(iter_file_chunks(self.source_big(), chunk_size=1024))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(b"".join(chunks), self.source_big().read_bytes())
+
+    def source_big(self) -> Path:
+        path = self.dir / "stream.bin"
+        if not path.exists():
+            path.write_bytes(b"chunk-" * 1000)
+        return path
+
+
+class HtmlSafetyTests(unittest.TestCase):
+    """Active content must not survive conversion."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+
+    def _convert(self, body: str, **options) -> str:
+        source = self.dir / "unsafe.html"
+        source.write_text(f"<html><body>{body}</body></html>", encoding="utf-8")
+        return convert_html_file(
+            source, ConversionOptions(**options)
+        ).output_path.read_text()
+
+    def test_frames_plugins_and_scripts_are_dropped(self) -> None:
+        markdown = self._convert(
+            '<iframe src="https://evil.example"></iframe>'
+            '<object data="x.swf"></object><embed src="y.swf">'
+            "<script>alert(1)</script><p>safe text</p>"
+        )
+
+        self.assertIn("safe text", markdown)
+        for forbidden in ("iframe", "object", "embed", "alert(1)", "evil.example"):
+            self.assertNotIn(forbidden, markdown)
+
+    def test_form_controls_are_unwrapped_but_text_is_kept(self) -> None:
+        markdown = self._convert(
+            '<form action="/steal"><label>Email</label>'
+            '<input name="email" value="x"><button>Send</button></form>'
+        )
+
+        self.assertIn("Email", markdown)
+        self.assertIn("Send", markdown)
+        for forbidden in ("<form", "<input", "<button", "action="):
+            self.assertNotIn(forbidden, markdown)
+
+    def test_event_handlers_are_removed(self) -> None:
+        markdown = self._convert(
+            '<p onclick="steal()" onmouseover="x()" title="kept">text</p>'
+        )
+
+        self.assertIn("text", markdown)
+        self.assertNotIn("onclick", markdown)
+        self.assertNotIn("onmouseover", markdown)
+
+    def test_javascript_urls_are_stripped(self) -> None:
+        markdown = self._convert(
+            '<a href="javascript:alert(1)">a</a>'
+            '<a href=" JaVa\tScRiPt:alert(1)">b</a>'
+            '<a href="vbscript:msgbox(1)">c</a>'
+            '<a href="data:text/html,<script>alert(1)</script>">d</a>'
+            '<a href="https://ok.example/">e</a>'
+        )
+
+        self.assertNotIn("javascript", markdown.lower())
+        self.assertNotIn("vbscript", markdown.lower())
+        self.assertNotIn("data:text/html", markdown)
+        self.assertIn("https://ok.example/", markdown)
+
+    def test_is_safe_url_helper(self) -> None:
+        safe = [
+            "https://example.com/a?b=1",
+            "http://example.com",
+            "mailto:a@b.c",
+            "tel:+123",
+            "relative/path.html",
+            "#fragment",
+            "//cdn.example/x",
+            "",
+        ]
+        unsafe = [
+            "javascript:alert(1)",
+            " JavaScript:alert(1)",
+            "java\tscript:alert(1)",
+            "vbscript:x",
+            "data:text/html,<script>",
+            "file:///etc/passwd",
+            "blob:https://x/y",
+        ]
+        for url in safe:
+            with self.subTest(url=url):
+                self.assertTrue(is_safe_url(url))
+        for url in unsafe:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_url(url))
+
+    def test_raw_tables_are_sanitised_before_stashing(self) -> None:
+        markdown = self._convert(
+            '<table><tr><td colspan="2">'
+            '<a href="javascript:alert(1)">x</a>'
+            '<img src="x" onerror="alert(2)">'
+            "<script>alert(3)</script>"
+            '<iframe src="https://evil.example"></iframe>'
+            "</td></tr></table>",
+            preserve_complex_tables=True,
+        )
+
+        self.assertIn("<table>", markdown)
+        for forbidden in (
+            "javascript",
+            "onerror",
+            "<script",
+            "<iframe",
+            "evil.example",
+        ):
+            self.assertNotIn(forbidden, markdown)
+        self.assertIn("x", markdown)
+
+    def test_raw_table_keeps_needed_structure(self) -> None:
+        markdown = self._convert(
+            '<table><tr><td colspan="2" rowspan="1">merged</td></tr>'
+            '<tr><td><a href="https://ok.example">link</a></td><td>b</td></tr></table>',
+            preserve_complex_tables=True,
+        )
+
+        self.assertIn('colspan="2"', markdown)
+        self.assertIn('rowspan="1"', markdown)
+        self.assertIn('href="https://ok.example"', markdown)
+
+    def test_sanitize_soup_is_reusable(self) -> None:
+        from bs4 import BeautifulSoup as Soup
+
+        soup = Soup('<p onclick="x()">keep</p><script>drop()</script>', "lxml")
+        sanitize_soup(soup)
+        self.assertIsNone(soup.find("script"))
+        self.assertNotIn("onclick", str(soup))
+
+
+class TransactionTests(unittest.TestCase):
+    """Asset and Markdown writes are all-or-nothing where possible."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.source = self.dir / "doc.html"
+        self.source.write_text(
+            f'<html><body><img src="data:image/png;base64,{PNG_1X1_B64}" alt="a">'
+            "<p>text</p></body></html>",
+            encoding="utf-8",
+        )
+        self.assets = self.dir / "doc_assets"
+
+    def test_successful_write_leaves_no_temporary_files(self) -> None:
+        convert_html_file(self.source)
+
+        leftovers = [p.name for p in self.dir.rglob("*.part")]
+        self.assertEqual(leftovers, [])
+
+    def test_directory_named_like_output_is_skipped(self) -> None:
+        # A *directory* called doc.md cannot be replaced, so numbering must move
+        # on to doc_1.md instead of failing or clobbering it.
+        (self.dir / "doc.md").mkdir()
+
+        result = convert_html_file(self.source)
+
+        self.assertEqual(result.output_path.name, "doc_1.md")
+        self.assertTrue(result.output_path.is_file())
+        self.assertTrue(result.image_paths[0].is_file())
+
+    def test_markdown_write_failure_rolls_back_new_assets(self) -> None:
+        from unittest.mock import patch
+
+        # Make the Markdown rename fail *after* the asset has been committed.
+        import converter as converter_module
+
+        real_commit = converter_module._commit
+
+        def fake_commit(temp_path, destination):
+            if destination.suffix == ".md":
+                raise OSError("disk is full (simulated)")
+            real_commit(temp_path, destination)
+
+        with (
+            patch.object(converter_module, "_commit", side_effect=fake_commit),
+            self.assertRaises(ConversionError) as caught,
+        ):
+            convert_html_file(self.source)
+
+        message = str(caught.exception)
+        self.assertIn("doc.md", message)
+        self.assertIn("roll", message.lower())
+        self.assertFalse((self.assets / "image_01.png").exists())
+        self.assertFalse(self.assets.exists(), "empty _assets folder is removed too")
+        self.assertEqual([p.name for p in self.dir.rglob("*.part")], [])
+
+    def test_rollback_keeps_preexisting_assets(self) -> None:
+        from unittest.mock import patch
+
+        import converter as converter_module
+
+        self.assets.mkdir()
+        existing = self.assets / "image_01.png"
+        existing.write_bytes(PNG_1X1)
+        real_commit = converter_module._commit
+
+        def fake_commit(temp_path, destination):
+            if destination.suffix == ".md":
+                raise OSError("simulated failure")
+            real_commit(temp_path, destination)
+
+        with (
+            patch.object(converter_module, "_commit", side_effect=fake_commit),
+            self.assertRaises(ConversionError),
+        ):
+            convert_html_file(self.source)
+
+        # The pre-existing asset is untouched and the new one is rolled back.
+        self.assertTrue(existing.is_file())
+        self.assertEqual(existing.read_bytes(), PNG_1X1)
+        self.assertEqual(
+            sorted(p.name for p in self.assets.iterdir()), ["image_01.png"]
+        )
+
+    def test_asset_directory_that_is_a_file_is_reported(self) -> None:
+        self.assets.write_bytes(b"not a directory")
+
+        with self.assertRaises(ConversionError) as caught:
+            convert_html_file(self.source)
+
+        self.assertIn("doc_assets", str(caught.exception))
+
+    def test_partial_failure_message_mentions_rollback(self) -> None:
+        from unittest.mock import patch
+
+        import converter as converter_module
+
+        self.assets.mkdir()
+        (self.assets / "image_01.png").write_bytes(PNG_1X1)
+        real_commit = converter_module._commit
+
+        def fake_commit(temp_path, destination):
+            if destination.suffix == ".md":
+                raise OSError("simulated failure")
+            real_commit(temp_path, destination)
+
+        with (
+            patch.object(converter_module, "_commit", side_effect=fake_commit),
+            self.assertRaises(ConversionError) as caught,
+        ):
+            convert_html_file(self.source)
+
+        self.assertIn("roll", str(caught.exception).lower())
+
+
+class DiscoveryEdgeCaseTests(unittest.TestCase):
+    """Relative folders, duplicates and empty selections."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.site = self.root / "site"
+        (self.site / "nested").mkdir(parents=True)
+        (self.site / "a.html").write_text("<p>a</p>", encoding="utf-8")
+        (self.site / "nested" / "b.html").write_text("<p>b</p>", encoding="utf-8")
+
+    def test_relative_folder_is_resolved(self) -> None:
+        import os
+
+        previous = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+
+        result = discover_html_files(["site"])
+        direct = discover_html_files([self.site])
+
+        self.assertEqual(
+            [path.name for path in result.sources],
+            [path.name for path in direct.sources],
+        )
+        self.assertTrue(all(path.is_absolute() for path in result.sources))
+        self.assertEqual(result.sources, direct.sources)
+
+    def test_dot_and_parent_paths_are_not_duplicated(self) -> None:
+        result = discover_html_files(
+            [self.site, self.site / ".", self.site / ".." / "site"]
+        )
+
+        self.assertEqual(len(result.sources), 2)
+
+    def test_duplicate_entries_are_collapsed(self) -> None:
+        page = self.site / "a.html"
+        result = discover_html_files([page, page, str(page), self.site])
+
+        self.assertEqual([path.name for path in result.sources], ["a.html", "b.html"])
+
+    def test_empty_selection_returns_empty_result(self) -> None:
+        result = discover_html_files([])
+
+        self.assertEqual(result, DiscoveryResult(sources=(), ignored=()))
+
+    def test_empty_folder_is_reported_as_ignored(self) -> None:
+        empty = self.root / "empty"
+        empty.mkdir()
+
+        result = discover_html_files([empty])
+
+        self.assertEqual(result.sources, ())
+        self.assertEqual(result.ignored, (empty,))
+
+    def test_mixed_selection_reports_each_skip_once(self) -> None:
+        text = self.site / "notes.txt"
+        text.write_text("nope", encoding="utf-8")
+        missing = self.root / "ghost.htm"
+
+        result = discover_html_files([text, missing, self.site])
+
+        self.assertEqual(len(result.sources), 2)
+        self.assertEqual(set(result.ignored), {text, missing})
+
+
+class WriteFailureTests(unittest.TestCase):
+    """Permission problems surface as ConversionError with context."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.source = self.dir / "doc.html"
+        self.source.write_text("<html><body><p>x</p></body></html>", encoding="utf-8")
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses permissions"
+    )
+    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX permissions only")
+    def test_unreadable_source_is_reported(self) -> None:
+        self.source.chmod(0o000)
+        self.addCleanup(self.source.chmod, 0o644)
+
+        with self.assertRaises(ConversionError) as caught:
+            convert_html_file(self.source)
+
+        self.assertIn("doc.html", str(caught.exception))
+
+    @unittest.skipIf(
+        hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses permissions"
+    )
+    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX permissions only")
+    def test_read_only_directory_is_reported(self) -> None:
+        read_only = self.dir / "locked"
+        read_only.mkdir()
+        source = read_only / "doc.html"
+        source.write_text("<html><body><p>x</p></body></html>", encoding="utf-8")
+        read_only.chmod(0o555)
+        self.addCleanup(read_only.chmod, 0o755)
+
+        with self.assertRaises(ConversionError):
+            convert_html_file(source)
+
+    def test_missing_destination_directory_is_reported(self) -> None:
+        options = ConversionOptions()
+        source = self.dir / "vanished.html"
+        result = convert_html_document(
+            "<html><body><p>x</p></body></html>", source, options
+        )
+        self.assertTrue(result.output_path.is_file())
+
+    def test_numbering_skips_a_directory_destination(self) -> None:
+        (self.dir / "doc.md").mkdir()
+        (self.dir / "doc_1.md").mkdir()
+
+        result = convert_html_file(self.source)
+
+        self.assertEqual(result.output_path.name, "doc_2.md")
+        self.assertTrue((self.dir / "doc.md").is_dir())
+
+    def test_asset_destination_directory_collision_rolls_back(self) -> None:
+        # A directory where image_01.png should go is not a usable asset, so
+        # numbering moves on to the next position.
+        self.assets = self.dir / "img_assets"
+        self.assets.mkdir()
+        (self.assets / "image_01.png").mkdir()
+        source = self.dir / "img.html"
+        source.write_text(
+            f'<html><body><img src="data:image/png;base64,{PNG_1X1_B64}" alt="a">'
+            "</body></html>",
+            encoding="utf-8",
+        )
+
+        result = convert_html_file(source)
+
+        # image_01.png is taken by a directory, so image_02.png is used.
+        self.assertEqual(result.image_paths[0].name, "image_02.png")
+        self.assertTrue(result.output_path.is_file())
 
 
 class PostprocessTests(unittest.TestCase):

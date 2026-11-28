@@ -1,0 +1,179 @@
+name: tests
+
+on:
+  push:
+    branches:
+      - main
+      - "arena/**"
+  pull_request:
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  unit-tests:
+    name: tests (py${{ matrix.python }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+        python:
+          - "3.10"
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Create isolated virtual environment
+        shell: bash
+        run: |
+          python -m venv .venv
+
+      - name: Install dependencies into the venv
+        shell: bash
+        run: |
+          if [ -f .venv/bin/python ]; then
+            PY=.venv/bin/python
+          else
+            PY=.venv/Scripts/python.exe
+          fi
+          echo "VIRTUAL_ENV_PY=$PY" >> "$GITHUB_ENV"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install -r requirements-dev.txt
+
+      - name: Dependency check
+        shell: bash
+        run: |
+          "$VIRTUAL_ENV_PY" -m pip check
+          "$VIRTUAL_ENV_PY" -m pip list
+
+      - name: Byte-compile all sources
+        shell: bash
+        run: |
+          "$VIRTUAL_ENV_PY" -m compileall -q -f -x '\.venv' .
+
+      - name: Lint and format check
+        shell: bash
+        run: |
+          "$VIRTUAL_ENV_PY" -m ruff check \
+            --select F,E9,I,UP,B,ARG,SIM,C4,PIE,RET,RSE \
+            --ignore ARG002,ARG005 .
+          "$VIRTUAL_ENV_PY" -m ruff format --check .
+
+      - name: Unit tests (no GUI)
+        shell: bash
+        run: |
+          "$VIRTUAL_ENV_PY" -m unittest -v test_converter.py
+
+      - name: Install Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0
+
+      - name: GUI tests (offscreen Qt)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          "$VIRTUAL_ENV_PY" -m unittest -v test_ui.py
+
+  build:
+    name: pyinstaller smoke build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+        python:
+          - "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Create isolated virtual environment
+        shell: bash
+        run: |
+          python -m venv .venv
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          if [ -f .venv/bin/python ]; then
+            PY=.venv/bin/python
+          else
+            PY=.venv/Scripts/python.exe
+          fi
+          echo "VIRTUAL_ENV_PY=$PY" >> "$GITHUB_ENV"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install -r requirements-dev.txt
+
+      - name: PyInstaller smoke build
+        shell: bash
+        run: |
+          "$VIRTUAL_ENV_PY" -m PyInstaller \
+            --windowed --onefile --name HTML2MD \
+            --noconfirm --clean main.py
+
+      - name: Verify the executable exists
+        shell: bash
+        run: |
+          if [ -f dist/HTML2MD.exe ]; then
+            echo "built dist/HTML2MD.exe"
+            ls -l dist/HTML2MD.exe
+          elif [ -f dist/HTML2MD ]; then
+            echo "built dist/HTML2MD"
+            ls -l dist/HTML2MD
+          else
+            echo "PyInstaller produced no executable" >&2
+            exit 1
+          fi
+
+      - name: Upload executable artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HTML2MD-${{ runner.os }}-py${{ matrix.python }}
+          path: |
+            dist/HTML2MD
+            dist/HTML2MD.exe
+          if-no-files-found: ignore
+          retention-days: 7
