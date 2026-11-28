@@ -6,7 +6,9 @@ from pathlib import Path
 
 import xmlrunner
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Import the project modules from the working directory (the repository root),
+# not from scripts/ where this file lives.
+sys.path.insert(0, str(Path.cwd()))
 output = Path(sys.argv[1] if len(sys.argv) > 1 else "ui-tests.xml")
 output.mkdir(parents=True, exist_ok=True)
 suite = unittest.defaultTestLoader.loadTestsFromName("test_ui")
