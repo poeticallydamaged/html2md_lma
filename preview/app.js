@@ -48,7 +48,10 @@
   function setBusy(value) {
     busy = value;
     document.body.classList.toggle("busy", value);
-    cancelBtn.disabled = !value;
+    // The preview API answers each batch in a single synchronous request, so
+    // there is nothing to interrupt. Cancel stays disabled and explains why;
+    // real cancellation lives in the native app (worker.request_cancel()).
+    cancelBtn.disabled = true;
     document.querySelectorAll(".chip").forEach((chip) => {
       chip.disabled = value;
     });
@@ -203,6 +206,14 @@
     fileList.scrollIntoView({ behavior: "smooth", block: "center" });
   });
 
+  $("browseFolderBtn").addEventListener("click", () => {
+    if (busy) return;
+    // Mirrors the native "Browse Folder…": every page in the folder is queued.
+    const pages = knownFiles.filter((file) => file.kind === "html").map((file) => file.name);
+    appendLog(`[INFO] Folder selection: ${pages.length} page(s) found.`);
+    convert(pages);
+  });
+
   $("clearBtn").addEventListener("click", () => {
     logEl.innerHTML = '<div class="log-empty">Conversion results appear here.</div>';
     outputEl.hidden = true;
@@ -211,10 +222,10 @@
   });
 
   cancelBtn.addEventListener("click", () => {
-    selectedRunToken++;
-    setBusy(false);
-    statusEl.textContent = "Cancelled — conversions in this preview finish instantly.";
-    appendLog("[INFO] Cancel requested.");
+    // Unreachable while disabled; kept so the control stays honest if enabled.
+    appendLog(
+      "[INFO] Cancellation runs in the native app. This preview answers each batch in one request.",
+    );
   });
 
   loadFiles();

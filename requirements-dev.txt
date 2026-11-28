@@ -1,0 +1,9 @@
+# Development and build tooling.
+# Tool versions are pinned exactly so lint/format/build output is reproducible;
+# runtime dependencies stay as ranges in requirements.txt.
+
+-r requirements.txt
+
+ruff==0.17.6
+pyinstaller==6.22.3
+PyYAML==6.0.3
