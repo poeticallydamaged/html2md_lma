@@ -27,16 +27,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Every supported version on Linux; the other platforms get one entry
+        # in include: below. 3.10-3.14 x 3 OS would be 15 jobs of the same
+        # pure-Python code.
         os:
           - ubuntu-latest
-          - windows-latest
-          - macos-latest
         python:
           - "3.10"
           - "3.11"
           - "3.12"
           - "3.13"
           - "3.14"
+        include:
+          - os: windows-latest
+            python: "3.10"
+          - os: macos-latest
+            python: "3.10"
 
     steps:
       - uses: actions/checkout@v4
