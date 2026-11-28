@@ -28,7 +28,7 @@ test-converter:  ## Conversion pipeline tests (no Qt needed)
 	./scripts/run.sh -m unittest -v test_converter.py
 
 test-ui:  ## Qt/worker tests (headless)
-	QT_QPA_PLATFORM=offscreen ./scripts/run.sh -m unittest -v test_ui.py
+	QT_QPA_PLATFORM=offscreen HTML2MD_REQUIRE_QT=1 ./scripts/run.sh -m unittest -v test_ui.py
 
 lint:  ## Lint and format check
 	./scripts/run.sh -m ruff check --select F,E9,I,UP,B,ARG,SIM,C4,PIE,RET,RSE --ignore ARG002,ARG005 .

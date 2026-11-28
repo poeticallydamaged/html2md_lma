@@ -142,8 +142,9 @@ discovery edge cases (relative and duplicate paths, empty folders) and permissio
 batches, the batch summary, settings restoration and the close behaviour.
 
 > On Linux the Qt libraries (e.g. `libgl1`, `libxkbcommon-x11-0`) must be installed; see
-> *Troubleshooting*. If PySide6 cannot be imported, `test_ui.py` skips itself instead of
-> failing.
+> *Troubleshooting*. Without PySide6, `test_ui.py` skips itself so the Qt-free suite stays
+> usable. `make test-ui` and CI export `HTML2MD_REQUIRE_QT=1`, which turns that skip into
+> a hard failure — a broken Qt install can never masquerade as a green run.
 
 A finished batch looks like this — the progress bar reports the final counts and every
 output path is in the log:

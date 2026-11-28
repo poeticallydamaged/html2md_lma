@@ -5,8 +5,13 @@ These run headlessly with the ``offscreen`` Qt platform plugin::
     QT_QPA_PLATFORM=offscreen python -m unittest -v test_ui.py
 
 On Linux the Qt runtime libraries (``libGL``, ``libxkbcommon``...) must be
-installed; see the README troubleshooting section. If PySide6 cannot be
-imported the whole module is skipped instead of failing the suite.
+installed; see the README troubleshooting section.
+
+If PySide6 is genuinely absent (``pip install -r requirements.txt`` not run, or
+someone running only ``test_converter.py`` on a bare interpreter) the module
+skips so the Qt-free suite stays usable. Set ``HTML2MD_REQUIRE_QT=1`` to turn
+that skip into a failure — CI and ``make test-ui`` use it so a broken Qt
+install can never masquerade as a green run.
 
 The module deliberately does **not** define a custom ``QApplication``; a single
 instance is created per test run and reused, which is what PySide6 expects.
@@ -29,8 +34,26 @@ try:  # pragma: no cover - exercised by CI on every platform
     from PySide6.QtWidgets import QApplication
 
     PYSIDE_AVAILABLE = True
-except ImportError:  # pragma: no cover - dependency missing
+except ImportError as exc:  # pragma: no cover - dependency missing/broken
     PYSIDE_AVAILABLE = False
+    PYSIDE_ERROR = exc
+else:
+    PYSIDE_ERROR = None
+
+# CI, `make test-ui` and the workflow set this so a missing or mislinked Qt
+# cannot silently skip the whole suite and still look green.
+REQUIRE_QT = os.environ.get("HTML2MD_REQUIRE_QT", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
+if REQUIRE_QT and not PYSIDE_AVAILABLE:
+    raise ImportError(
+        "HTML2MD_REQUIRE_QT is set but PySide6 could not be imported: "
+        f"{PYSIDE_ERROR}. Install the runtime dependencies and the system Qt "
+        "libraries (see the README troubleshooting section)."
+    )
 
 
 PNG_1X1 = bytes.fromhex(

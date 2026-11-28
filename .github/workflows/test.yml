@@ -102,6 +102,7 @@ jobs:
         shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
+          HTML2MD_REQUIRE_QT: "1"
         run: |
           "$VIRTUAL_ENV_PY" -m unittest -v test_ui.py
 
