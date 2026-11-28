@@ -114,18 +114,36 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           HTML2MD_REQUIRE_QT: "1"
         run: |
-          # Failures are also written to a JUnit report; the next step echoes
-          # them into the log and as a workflow annotation.
-          "$VIRTUAL_ENV_PY" -m pip install --quiet xmlrunner
-          "$VIRTUAL_ENV_PY" scripts/run_ui_tests.py "$RUNNER_TEMP/ui-report"
+          # scripts/run_ui_tests.py is stdlib-only, always writes a JUnit
+          # report, prints a summary, and exits non-zero on failure. Run it
+          # under `|| status=$?` so the report is printed even when it fails.
+          status=0
+          "$VIRTUAL_ENV_PY" scripts/run_ui_tests.py "$RUNNER_TEMP/ui-report" || status=$?
+          echo "----- JUnit report -----"
+          cat "$RUNNER_TEMP/ui-report/test_ui.xml" 2>/dev/null | head -60
+          if [ "$status" -ne 0 ]; then
+            echo "::error title=GUI tests failed::exit status $status (see the JUnit report above)"
+          fi
+          exit "$status"
 
       - name: Report GUI test failures
         if: failure()
         shell: bash
         run: |
-          echo "::error title=GUI tests failed::$(grep -ho 'message="[^"]*"' "$RUNNER_TEMP"/ui-report/*.xml | head -3 | tr '\n' ' ')"
-          echo "----- JUnit reports -----"
-          cat "$RUNNER_TEMP"/ui-report/*.xml 2>/dev/null | head -100
+          python - "$RUNNER_TEMP/ui-report/test_ui.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          try:
+              root = ET.parse(sys.argv[1]).getroot()
+          except Exception as exc:  # report never written
+              print(f"::error title=GUI tests failed::no JUnit report: {exc}")
+              raise SystemExit(0)
+          for case in root.iter("testcase"):
+              for kind in ("failure", "error"):
+                  node = case.find(kind)
+                  if node is not None:
+                      message = (node.get("message") or "").strip().splitlines()[-1]
+                      print(f"::error title={case.get('name')}::{message[:900]}")
+          PY
 
       - name: Upload GUI test report
         if: always()
