@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTML to Markdown — interface preview</title>
+<style>
+/*__APP_CSS__*/
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <h1 class="title">HTML to Markdown</h1>
+    <p class="subtitle">Clean, local conversion with nothing uploaded anywhere.
+      Markdown and extracted images land beside each source file.</p>
+  </header>
+
+  <section class="dropzone" id="dropzone" tabindex="0" role="button"
+           aria-label="Drop HTML files or folders here">
+    <div class="glyph">⇩</div>
+    <div class="drop-title">Drop HTML files or folders here</div>
+    <div class="drop-hint">Each .md file is saved right next to its .html source —<br>
+      drop a folder to convert every page inside it.</div>
+    <div class="drop-note" id="dropNote">Preview: drag the sample files below, or click to choose.</div>
+  </section>
+
+  <section class="files" id="files">
+    <div class="files-head">Sample files</div>
+    <div class="file-list" id="fileList"></div>
+  </section>
+
+  <section class="options">
+    <div class="options-title">Conversion options</div>
+    <div class="options-grid" id="options">
+      <label class="check"><input type="checkbox" id="opt-extract" checked>
+        <span class="box"></span><span>Extract Base64 images to _assets folder</span></label>
+      <label class="check"><input type="checkbox" id="opt-overwrite">
+        <span class="box"></span><span>Overwrite existing .md files</span></label>
+      <label class="check"><input type="checkbox" id="opt-frontmatter">
+        <span class="box"></span><span>Add YAML frontmatter from &lt;title&gt; / &lt;meta&gt;</span></label>
+      <label class="check"><input type="checkbox" id="opt-rawtables" checked>
+        <span class="box"></span><span>Preserve complex tables as raw HTML</span></label>
+    </div>
+  </section>
+
+  <div class="buttons">
+    <button class="btn" id="browseBtn">Browse Files…</button>
+    <button class="btn danger" id="cancelBtn" disabled>Cancel</button>
+    <div class="spacer"></div>
+    <button class="btn" id="clearBtn">Clear Log</button>
+  </div>
+
+  <div class="progress" id="progress" role="progressbar" aria-valuemin="0" aria-valuemax="1">
+    <div class="progress-fill" id="progressFill"></div>
+    <div class="progress-label" id="progressLabel">Idle</div>
+  </div>
+
+  <div class="status" id="status">Ready — drop some HTML files to get started.</div>
+
+  <section class="log-panel">
+    <div class="log-title">Activity log</div>
+    <div class="log" id="log"><div class="log-empty">Conversion results appear here.</div></div>
+  </section>
+
+  <section class="output" id="output" hidden>
+    <div class="log-title">Generated Markdown</div>
+    <div class="output-body" id="outputBody"></div>
+  </section>
+
+  <p class="footnote">
+    Browser preview of the PySide6 interface. Conversions run through the real
+    <code>converter.py</code> pipeline in a temporary folder; the desktop app writes beside your
+    source files. Run <code>python main.py</code> for the native window.
+  </p>
+</div>
+<script>
+/*__APP_JS__*/
+</script>
+</body>
+</html>
