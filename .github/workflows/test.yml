@@ -114,7 +114,19 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           HTML2MD_REQUIRE_QT: "1"
         run: |
-          "$VIRTUAL_ENV_PY" -m unittest -v test_ui.py
+          # Failures are also written to a JUnit report so the per-test reason
+          # is retrievable as an artifact even when the raw log is not.
+          "$VIRTUAL_ENV_PY" -m pip install --quiet xmlrunner
+          "$VIRTUAL_ENV_PY" scripts/run_ui_tests.py "$RUNNER_TEMP/ui-report"
+
+      - name: Upload GUI test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-test-report-${{ matrix.python }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/ui-report/*.xml
+          if-no-files-found: ignore
+          retention-days: 5
 
   build:
     name: pyinstaller smoke build (${{ matrix.os }})
