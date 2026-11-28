@@ -462,38 +462,64 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(source.with_suffix(".md").is_file())
 
     def test_cancel_button_cancels_a_running_batch(self) -> None:
-        window = self._window()
+        """Cancel mid-batch and assert the batch stopped early.
+
+        The worker and thread are built here (mirroring ``_start_batch``) so the
+        ``progress`` handler is connected *before* the thread starts; connecting
+        afterwards misses the first emission and the batch can finish first.
+        """
+
+        from PySide6.QtCore import QThread
+
+        from converter import ConversionOptions
+        from worker import ConversionWorker
+
         site = self.dir / "many"
         site.mkdir()
         body = "<p>" + "lorem ipsum " * 400 + "</p>"
-        for index in range(60):
-            (site / f"p{index:02d}.html").write_text(
+        for index in range(120):
+            (site / f"p{index:03d}.html").write_text(
                 f"<html><body><h1>{index}</h1>{body}</body></html>", encoding="utf-8"
             )
+        sources = sorted(site.glob("*.html"))
+        self.assertEqual(len(sources), 120)
 
-        window._on_paths_received([str(site)])
-        worker = window._worker
+        window = self._window()
+        window._set_busy(True)
+        thread = QThread(window)
+        worker = ConversionWorker(sources, ConversionOptions())
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(window._on_progress)
+        worker.log_message.connect(window._append_log)
+        worker.finished.connect(window._on_worker_finished)
+        worker.finished.connect(thread.quit)
+        window._thread, window._worker = thread, worker
 
-        # Cancel a little while after the batch has started, using the real
-        # event loop rather than a polling loop (see wait_for_signal).
-        from PySide6.QtCore import QTimer
+        summaries: list = []
+        worker.finished.connect(lambda *_: summaries.append(worker.summary))
 
-        cancelled_after: list[int] = []
-
-        def cancel() -> None:
-            cancelled_after.append(worker.summary.processed if worker.summary else 0)
+        def cancel(*_args) -> None:
             window._cancel_conversion()
 
-        QTimer.singleShot(150, cancel)
+        worker.progress.connect(cancel)
+        thread.start()
+
         self.assertTrue(
-            finish_thread(window, timeout_ms=30_000),
+            finish_thread(window, timeout_ms=60_000),
             "thread finished signal never fired after cancelling",
         )
-        self.assertEqual(len(cancelled_after), 1, "the cancel timer did not run")
+
+        self.assertEqual(len(summaries), 1, "finished was not emitted exactly once")
+        summary = summaries[0]
+        self.assertIsNotNone(summary)
+        self.assertTrue(summary.cancelled, "the batch was never cancelled")
+        self.assertTrue(summary.cancelled_early, "cancellation did not stop the batch")
+        self.assertLess(summary.processed, 120)
 
         log = window.log_view.toPlainText()
         self.assertIn("Cancelled", log)
-        self.assertLess(window.progress_bar.value(), 60)
+        self.assertIn("Cancelled", window.status_label.text())
 
 
 @unittest.skipUnless(PYSIDE_AVAILABLE, "PySide6 is not installed")

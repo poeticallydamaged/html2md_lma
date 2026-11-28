@@ -614,6 +614,28 @@ class AssetCollisionTests(unittest.TestCase):
 
         self.assertEqual([path.name for path in result.image_paths], ["image_03.png"])
 
+    def test_overwrite_removes_assets_the_document_no_longer_uses(self) -> None:
+        source = self.dir / "shrinking.html"
+        image = f'<img src="data:image/png;base64,{PNG_1X1_B64}" alt="dot">'
+        source.write_text(f"<html><body>{image * 3}</body></html>", encoding="utf-8")
+        first = convert_html_file(source)
+        assets = first.image_paths[0].parent
+        self.assertEqual(
+            sorted(path.name for path in assets.iterdir()),
+            ["image_01.png", "image_02.png", "image_03.png"],
+        )
+
+        # The page now only has one image: overwriting must drop the two assets
+        # it no longer references, or the folder keeps stale, unlinking files.
+        source.write_text(f"<html><body>{image}</body></html>", encoding="utf-8")
+        second = convert_html_file(source, ConversionOptions(overwrite_existing=True))
+
+        self.assertEqual(
+            sorted(path.name for path in assets.iterdir()), ["image_01.png"]
+        )
+        self.assertEqual(second.assets_replaced, 1)
+        self.assertNotIn("image_02", second.output_path.read_text())
+
     def test_overwrite_replaces_the_exact_existing_set(self) -> None:
         options = ConversionOptions(overwrite_existing=True)
         convert_html_file(self.source, options)
@@ -833,14 +855,27 @@ class HtmlSafetyTests(unittest.TestCase):
         ).output_path.read_text()
 
     def test_frames_plugins_and_scripts_are_dropped(self) -> None:
+        # An iframe's fallback text belongs to the embedded document, so the
+        # whole frame goes; object/embed are containers and their real content
+        # (and following siblings) must survive.
         markdown = self._convert(
-            '<iframe src="https://evil.example"></iframe>'
-            '<object data="x.swf"></object><embed src="y.swf">'
+            '<iframe src="https://evil.example">framed fallback</iframe>'
+            '<object data="x.swf"><p>object text</p></object>'
+            '<embed src="y.swf"><p>sibling after plugin</p>'
             "<script>alert(1)</script><p>safe text</p>"
         )
 
         self.assertIn("safe text", markdown)
-        for forbidden in ("iframe", "object", "embed", "alert(1)", "evil.example"):
+        self.assertIn("object text", markdown)
+        self.assertIn("sibling after plugin", markdown)
+        for forbidden in (
+            "iframe",
+            "framed fallback",
+            "embed",
+            "y.swf",
+            "alert(1)",
+            "evil.example",
+        ):
             self.assertNotIn(forbidden, markdown)
 
     def test_form_controls_are_unwrapped_but_text_is_kept(self) -> None:

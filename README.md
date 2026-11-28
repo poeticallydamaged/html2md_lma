@@ -22,13 +22,15 @@ activity log streams results as each file finishes.*
   Remote (`https://…`) and relative image paths are left exactly as they are.
   Numbering is per position, so a mixed PNG/JPEG page yields `image_01.png`,
   `image_02.jpg`. Existing assets are skipped (`image_02.png`) unless *Overwrite* is on,
-  in which case the exact numbered set is replaced instead of duplicated.
+  in which case the exact numbered set is replaced -- and numbered assets the document
+  no longer references are removed, so re-converting a page that lost an image does not
+  leave orphaned files behind. Files that are not numbered assets are never touched.
 - **Strict Base64 validation** — only line-wrapping whitespace is stripped and missing
   `=` padding is restored. Any other character (`!`, `%`, …) makes the image *skip with a
   warning* rather than decoding to garbage; the original `data:` URI stays in the output.
-- **HTML safety filtering** — `script`, `style`, `iframe`, `frame`, `object`, `embed`,
-  `svg`/`math` payloads and comments are removed; forms and media containers are unwrapped
-  so their text survives; `onclick`-style handlers, `style`, and
+- **HTML safety filtering** — `script`, `style`, `iframe`/`frame`/`frameset` (including
+  fallback text), `svg`/`math` payloads and comments are removed; `object`/`embed`/`applet`
+  and form controls are unwrapped so genuine content inside them survives; `onclick`-style handlers, `style`, and
   `javascript:`/`vbscript:`/`data:text/html` URLs are stripped. Raw tables go through the
   same filter before they are preserved.
 - **Bounded work** — configurable limits on source size, image count, per-image size and

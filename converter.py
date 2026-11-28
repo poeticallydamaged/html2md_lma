@@ -99,10 +99,12 @@ _DROPPED_TAGS: Final[tuple[str, ...]] = (
     "portal",
 )
 
-#: Elements that lxml may parse as *containers* (swallowing the following
-#: siblings inside them). They are unwrapped before being removed so their
-#: would-be children survive, then the now-empty shell is dropped.
-_CONTAINER_TAGS: Final[tuple[str, ...]] = ("embed", "object", "applet", "iframe")
+#: Elements that lxml may parse as *containers*, swallowing following siblings
+#: into themselves. They are unwrapped first so that real page content parsed
+#: inside them is re-parented instead of being deleted with the shell.
+#: ``iframe`` is deliberately absent: it is a frame, whose body is an embedded
+#: document (or link-farm fallback text), so the whole element is dropped.
+_CONTAINER_TAGS: Final[tuple[str, ...]] = ("embed", "object", "applet")
 
 #: Containers neutralised by unwrapping: the interactive shell goes away and
 #: the readable field labels/values are kept.
@@ -574,9 +576,10 @@ def _sanitize_element(element: Tag) -> None:
 def sanitize_soup(soup: BeautifulSoup) -> None:
     """Remove active content from a parsed document, in place.
 
-    Dropped entirely: scripts, styles, frames, plugins, SVG/MathML payloads,
-    comments and document metadata. Unwrapped: form/embedded-media containers,
-    so their text survives without the interactive shell. Every surviving
+    Dropped entirely: scripts, styles, frames (``iframe``/``frame``/``frameset``,
+    including any fallback text), plugins, SVG/MathML payloads, comments and
+    document metadata. Unwrapped: form/embedded-media containers, so their text
+    survives without the interactive shell. Every surviving
     element also loses event handlers, ``style``/``id``/``class``-style
     presentation hooks (except the classes markdownify reads for code
     languages, which are re-added below), and any ``href``/``src`` that uses an
@@ -659,6 +662,12 @@ def _image_suffix(mime_subtype: str) -> str:
     """Map a MIME subtype to a file extension, defaulting to ``.png``."""
 
     return _MIME_TO_SUFFIX.get(mime_subtype, ".png")
+
+
+def _asset_name_pattern(base_stem: str) -> re.Pattern[str]:
+    """Match ``<base_stem>_<nn><anything>``, i.e. any numbered asset."""
+
+    return re.compile(rf"^{re.escape(base_stem)}_\d{{2,}}[.][^.]*$", re.IGNORECASE)
 
 
 def _number_is_taken(
@@ -1110,17 +1119,48 @@ def _commit(temp_path: Path, destination: Path) -> None:
             temp_path.unlink(missing_ok=True)
 
 
+def _stale_asset_paths(
+    reservations: Sequence[tuple[AssetReservation, bytes]],
+    assets_dir: Path,
+    base_stem: str,
+) -> list[Path]:
+    """Return numbered assets that the current conversion no longer produces.
+
+    Only used with ``overwrite_existing``: re-converting a document that used to
+    have three images but now has two must not leave the old third asset (and
+    its now-dangling link target) behind.
+    """
+
+    keep = {reservation.absolute_path.name for reservation, _ in reservations}
+    pattern = _asset_name_pattern(base_stem)
+    try:
+        entries = list(assets_dir.iterdir())
+    except OSError:
+        return []
+    stale: list[Path] = []
+    for entry in entries:
+        if entry.name in keep or not entry.is_file():
+            continue
+        if pattern.match(entry.name):
+            stale.append(entry)
+    return stale
+
+
 def _apply_asset_writes(
     reservations: Sequence[tuple[AssetReservation, bytes]],
     assets_dir: Path,
     output_path: Path,
     markdown: str,
-) -> tuple[list[Path], int]:
+    *,
+    stale_assets: Sequence[Path] = (),
+) -> tuple[list[Path], int, list[Path]]:
     """Write assets then Markdown, rolling assets back if Markdown fails.
 
-    Returns ``(written_asset_paths, replaced_count)``. Assets that did not
-    exist before this call are removed again if the Markdown step raises, so a
-    failed conversion never leaves an orphaned ``_assets`` folder behind.
+    Returns ``(written_asset_paths, replaced_count, removed_stale_paths)``.
+    Assets that did not exist before this call are removed again if the
+    Markdown step raises, so a failed conversion never leaves an orphaned
+    ``_assets`` folder behind. Stale numbered assets are only deleted after the
+    Markdown has been committed, so a failure cannot lose them prematurely.
     """
 
     created_dir = False
@@ -1166,7 +1206,14 @@ def _apply_asset_writes(
             )
         raise ConversionError(f"Could not write {output_path.name}: {detail}") from exc
 
-    return written, replaced
+    # Markdown is committed; it is now safe to drop assets this run replaced.
+    removed: list[Path] = []
+    for path in stale_assets:
+        with contextlib.suppress(OSError):
+            path.unlink()
+            removed.append(path)
+
+    return written, replaced, removed
 
 
 # ---------------------------------------------------------------------------
@@ -1300,8 +1347,12 @@ def convert_html_document(
     if not markdown:
         markdown = "\n"
 
-    written, replaced = _apply_asset_writes(
-        reservations, assets_dir, output_path, markdown
+    stale: list[Path] = []
+    if opts.overwrite_existing and assets_dir.is_dir():
+        stale = _stale_asset_paths(reservations, assets_dir, "image")
+
+    written, replaced, _removed = _apply_asset_writes(
+        reservations, assets_dir, output_path, markdown, stale_assets=stale
     )
 
     return ConversionResult(
