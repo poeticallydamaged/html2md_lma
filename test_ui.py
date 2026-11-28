@@ -84,6 +84,29 @@ def signal_rows(spy) -> list[list]:
     return [list(spy.at(index)) for index in range(spy.count())]
 
 
+def finish_thread(window, timeout_ms: int = 20_000) -> bool:
+    """Run an event loop until *window*'s batch thread finishes.
+
+    ``window._thread`` is cleared when the thread's ``finished`` signal is
+    handled, and the ``QThread`` deletes itself right after, so the signal must
+    be connected *before* the loop runs; touching the object afterwards can
+    raise ``RuntimeError`` on a deleted C++ object.
+    """
+
+    thread = window._thread
+    if thread is None:  # finished before this helper was called
+        return True
+    finished: list[bool] = []
+
+    def done(*_args) -> None:
+        finished.append(True)
+
+    with contextlib.suppress(RuntimeError):  # already deleted
+        thread.finished.connect(done)
+    wait_for_signal(thread.finished, timeout_ms)
+    return bool(finished)
+
+
 def wait_for_signal(signal, timeout_ms: int = 20_000) -> bool:
     """Run a real event loop until *signal* fires or the timeout expires.
 
@@ -411,10 +434,7 @@ class WindowTests(unittest.TestCase):
         (folder / "skip.txt").write_text("nope", encoding="utf-8")
 
         window._on_paths_received([str(folder)])
-        thread = window._thread
-        self.assertTrue(
-            wait_for_signal(thread.finished), "thread finished signal never fired"
-        )
+        self.assertTrue(finish_thread(window), "batch did not finish")
         self.assertIsNone(window._thread)
 
         log = window.log_view.toPlainText()
@@ -433,8 +453,7 @@ class WindowTests(unittest.TestCase):
         unsupported.write_bytes(b"\xff\xd8\xff")
 
         window._on_paths_received([str(source), str(unsupported)])
-        thread = window._thread
-        self.assertTrue(wait_for_signal(thread.finished))
+        self.assertTrue(finish_thread(window), "batch did not finish")
 
         log = window.log_view.toPlainText()
         self.assertIn("[SKIP]", log)
@@ -453,7 +472,6 @@ class WindowTests(unittest.TestCase):
             )
 
         window._on_paths_received([str(site)])
-        thread = window._thread
         worker = window._worker
 
         # Cancel a little while after the batch has started, using the real
@@ -468,7 +486,7 @@ class WindowTests(unittest.TestCase):
 
         QTimer.singleShot(150, cancel)
         self.assertTrue(
-            wait_for_signal(thread.finished, timeout_ms=30_000),
+            finish_thread(window, timeout_ms=30_000),
             "thread finished signal never fired after cancelling",
         )
         self.assertEqual(len(cancelled_after), 1, "the cancel timer did not run")

@@ -114,10 +114,18 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           HTML2MD_REQUIRE_QT: "1"
         run: |
-          # Failures are also written to a JUnit report so the per-test reason
-          # is retrievable as an artifact even when the raw log is not.
+          # Failures are also written to a JUnit report; the next step echoes
+          # them into the log and as a workflow annotation.
           "$VIRTUAL_ENV_PY" -m pip install --quiet xmlrunner
           "$VIRTUAL_ENV_PY" scripts/run_ui_tests.py "$RUNNER_TEMP/ui-report"
+
+      - name: Report GUI test failures
+        if: failure()
+        shell: bash
+        run: |
+          echo "::error title=GUI tests failed::$(grep -ho 'message="[^"]*"' "$RUNNER_TEMP"/ui-report/*.xml | head -3 | tr '\n' ' ')"
+          echo "----- JUnit reports -----"
+          cat "$RUNNER_TEMP"/ui-report/*.xml 2>/dev/null | head -100
 
       - name: Upload GUI test report
         if: always()
